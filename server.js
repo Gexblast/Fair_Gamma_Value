@@ -765,3 +765,159 @@ app.get('/analyze', async (req, res) => {
 });
 
 app.listen(PORT, () => console.log('🚀 Gamma X backend on :' + PORT));
+// ================= SIGNAL TERMINAL ADDITIONS =================
+const HIST_URL = 'https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData';
+const TF_MAP = { '1m':'ONE_MINUTE','3m':'THREE_MINUTE','5m':'FIVE_MINUTE','15m':'FIFTEEN_MINUTE' };
+const INDEX_TOKEN = {
+  NIFTY:  { token:'99926000', exch:'NSE', optExch:'NFO', step:50 },
+  SENSEX: { token:'99919000', exch:'BSE', optExch:'BFO', step:100 }
+};
+
+// ---- Pine-parity indicator math ----
+function sma(arr,len){const o=[];let s=0;for(let i=0;i<arr.length;i++){s+=arr[i];if(i>=len)s-=arr[i-len];o.push(i>=len-1?s/len:NaN);}return o;}
+function ema(arr,len){const o=[];const k=2/(len+1);let prev=NaN;for(let i=0;i<arr.length;i++){
+  if(i<len-1){o.push(NaN);continue;}
+  if(i===len-1){let s=0;for(let j=0;j<len;j++)s+=arr[j];prev=s/len;o.push(prev);continue;}
+  prev=arr[i]*k+prev*(1-k);o.push(prev);}return o;}
+function rma(src,len){const o=[];const a=1/len;let prev=NaN;for(let i=0;i<src.length;i++){
+  if(i<len){if(i===len-1){let s=0;for(let j=1;j<=len;j++)s+=src[j];prev=s/len;o.push(prev);}else o.push(NaN);continue;}
+  prev=a*src[i]+(1-a)*prev;o.push(prev);}return o;}
+function wilderRSI(close,len){const g=[0],l=[0];for(let i=1;i<close.length;i++){const ch=close[i]-close[i-1];g.push(Math.max(ch,0));l.push(Math.max(-ch,0));}
+  const ag=rma(g,len),al=rma(l,len),out=[];
+  for(let i=0;i<close.length;i++){if(isNaN(ag[i])){out.push(NaN);continue;}
+    if(al[i]===0){out.push(100);continue;}const rs=ag[i]/al[i];out.push(100-100/(1+rs));}return out;}
+function crossover(a,b,i){return i>0&&!isNaN(a[i-1])&&!isNaN(b[i-1])&&a[i-1]<=b[i-1]&&a[i]>b[i];}
+function crossunder(a,b,i){return i>0&&!isNaN(a[i-1])&&!isNaN(b[i-1])&&a[i-1]>=b[i-1]&&a[i]<b[i];}
+
+// ---- throttle (3 req/s => 350ms spacing) + retry ----
+let _histChain = Promise.resolve();
+function throttleHist(fn){const p=_histChain.then(()=>new Promise(r=>setTimeout(r,350))).then(fn);
+  _histChain=p.catch(()=>{});return p;}
+async function angelHistorical(exch,token,interval,fromISO,toISO,tries=2){
+  return throttleHist(async()=>{
+    for(let t=0;t<=tries;t++){
+      try{
+        const body={exchange:exch,symboltoken:String(token),interval,fromdate:fromISO,todate:toISO};
+        const r=await fetch(HIST_URL,{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify(body)});
+        const j=await r.json();
+        if(j&&j.status&&Array.isArray(j.data))
+          return j.data.map(c=>({time:Math.floor(new Date(c[0]).getTime()/1000),open:c[1],high:c[2],low:c[3],close:c[4],volume:c[5]}));
+      }catch(e){}
+      await new Promise(r=>setTimeout(r,600));
+    }
+    return [];
+  });
+}
+// authHeaders() = reuse your existing header builder (Bearer jwt, X-PrivateKey, X-SourceID:WEB, X-UserType:USER, IP/MAC headers)
+
+// ---- date helpers (IST) ----
+function pad(n){return String(n).padStart(2,'0');}
+function stampFromDate(d){return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;}
+function nowStamp(){return stampFromDate(new Date());}
+function fromDaysAgo(days){const d=new Date(Date.now()-days*86400000);d.setHours(9,15,0,0);return stampFromDate(d);}
+function stampFromEpoch(sec){return stampFromDate(new Date(sec*1000));}
+
+// ---- candle cache: append instead of refetch ----
+const candleCache={}; // key: token|tf -> {rows, ts}
+function warmDays(tf){return tf==='3m'?6:tf==='5m'?8:tf==='15m'?20:5;}
+async function getCandlesCached(exch,token,tf){
+  const interval=TF_MAP[tf]||'FIVE_MINUTE';const key=token+'|'+tf;const c=candleCache[key];
+  if(c&&c.rows.length){
+    const last=c.rows[c.rows.length-1];
+    const fresh=await angelHistorical(exch,token,interval,stampFromEpoch(last.time),nowStamp());
+    if(fresh.length){const map=new Map(c.rows.map(r=>[r.time,r]));fresh.forEach(r=>map.set(r.time,r));
+      c.rows=[...map.values()].sort((a,b)=>a.time-b.time);}
+    c.ts=Date.now();return c.rows;
+  }
+  const rows=await angelHistorical(exch,token,interval,fromDaysAgo(warmDays(tf)),nowStamp());
+  candleCache[key]={rows,ts:Date.now()};return rows;
+}
+function isStale(rows){if(!rows.length)return true;return (Date.now()/1000-rows[rows.length-1].time)>15*60;}
+
+// ---- option token lookup via existing scrip master ----
+// scripMaster = your already-loaded OpenAPIScripMaster.json array.
+// strike in scrip master is stored *100 (e.g. 24000 -> "2400000").
+function resolveOptionToken(index,strike,type,expiry){
+  const ix=INDEX_TOKEN[index];const exch=ix.optExch;
+  const cands=scripMaster.filter(s=>s.name===index&&s.exch_seg===exch&&
+    Math.round(Number(s.strike))===Math.round(Number(strike)*100)&&s.symbol.endsWith(type));
+  if(!cands.length)return null;
+  let row;
+  if(expiry) row=cands.find(s=>s.expiry===expiry);
+  if(!row){cands.sort((a,b)=>new Date(a.expiry)-new Date(b.expiry));row=cands[0];} // nearest expiry
+  return row?{token:row.token,exch,symbol:row.symbol,expiry:row.expiry}:null;
+}
+
+// ---- GET /option-candles ----
+app.get('/option-candles',async(req,res)=>{
+  try{
+    const{index='NIFTY',strike,type='CE',tf='5m',expiry}=req.query;
+    const o=resolveOptionToken(index,strike,type,expiry);
+    if(!o)return res.json({error:'option token not found'});
+    const rows=await getCandlesCached(o.exch,o.token,tf);
+    const closes=rows.map(r=>r.close);const e200=ema(closes,200);
+    const emaLine=rows.map((r,i)=>({time:r.time,value:e200[i]})).filter(x=>!isNaN(x.value));
+    res.json({index,strike:Number(strike),type,tf,symbol:o.symbol,expiry:o.expiry,
+      candles:rows.map(r=>({time:r.time,open:r.open,high:r.high,low:r.low,close:r.close})),
+      ema200:emaLine,stale:isStale(rows)});
+  }catch(e){res.json({error:e.message});}
+});
+
+// ---- GET /rsi-ema-signal ----
+const _lastPush={}; // dedupe pushes per index+tf
+app.get('/rsi-ema-signal',async(req,res)=>{
+  try{
+    const{index='NIFTY',tf='5m'}=req.query;const ix=INDEX_TOKEN[index];
+    const rows=await getCandlesCached(ix.exch,ix.token,tf);
+    if(rows.length<210)return res.json({index,tf,state:'NONE',warn:'insufficient bars for 200 EMA',stale:isStale(rows)});
+    const closes=rows.map(r=>r.close),lows=rows.map(r=>r.low),highs=rows.map(r=>r.high);
+    const rsi=wilderRSI(closes,14),rsiSma=sma(rsi,14),e200=ema(closes,200);
+    const signals=[];
+    for(let i=1;i<rows.length;i++){
+      if(isNaN(e200[i])||isNaN(rsiSma[i])||isNaN(rsi[i]))continue;
+      if(crossover(rsi,rsiSma,i)&&lows[i]<=e200[i]&&closes[i]>e200[i])
+        signals.push({time:rows[i].time,side:'BUY_CE',i});
+      if(crossunder(rsi,rsiSma,i)&&highs[i]>=e200[i]&&closes[i]<e200[i])
+        signals.push({time:rows[i].time,side:'BUY_PE',i});
+    }
+    const last=signals[signals.length-1];
+    const barsSince=last?rows.length-1-last.i:999;
+    const state=(last&&barsSince<=3)?last.side:'NONE';   // "fresh" = within last 3 bars
+    const stale=isStale(rows);
+    const spot=closes[closes.length-1];const step=ix.step;
+    const atm=Math.round(spot/step)*step;
+    const side=state==='BUY_PE'?'PE':'CE';
+    const strikeList=[];for(let k=0;k<6;k++)strikeList.push(side==='CE'?atm+k*step:atm-k*step);
+
+    // fair value + greeks from your existing analyze() machinery (thin wrapper)
+    const enriched=await Promise.all(strikeList.map(async st=>{
+      const m=await strikeMetrics(index,st,side); // {fairValue,ltp,edge,delta,gamma,theta,vega,targetPrice}
+      return{strike:st,type:side,...m};
+    }));
+
+    // unified entry-quality score (0-100) blending existing stacks
+    const u=await ultimateSignalSnapshot(index); // wrapper over dealerExposure/orderFlow/trendRegime/vixRegime/IV
+    let score=0;const reasons=[];
+    if(state!=='NONE'){score+=40;reasons.push('RSI-SMA cross at 200 EMA');}
+    if(u.dealerAligned(side)){score+=20;reasons.push('Dealer pressure aligned');}
+    if(u.orderFlowAligned(side)){score+=15;reasons.push('Order flow aligned');}
+    if(u.trendAligned(side)){score+=15;reasons.push('Trend regime aligned');}
+    if(u.vixOk){score+=10;reasons.push('VIX regime ok');}
+
+    // push on a FRESH signal only (reuse existing broadcastPush)
+    if(state!=='NONE'&&last&&!stale&&_lastPush[index+tf]!==last.time){
+      _lastPush[index+tf]=last.time;
+      broadcastPush({title:`${index} ${state==='BUY_CE'?'BUY CALL':'BUY PUT'} (${tf})`,
+        body:`RSI-SMA cross at 200 EMA. ATM ${atm}. Quality ${score}/100. Paper-trade only.`});
+    }
+    res.json({index,tf,state,side,spot,atm,barsSince,score,reasons,
+      recent:signals.slice(-5).map(s=>({time:s.time,side:s.side})),
+      strikes:enriched,
+      checklist:{signalFired:state!=='NONE',dealer:u.dealerAligned(side),
+        orderFlow:u.orderFlowAligned(side),trend:u.trendAligned(side),vix:u.vixOk,
+        edgePositive:enriched[0]&&enriched[0].edge>0,
+        thetaWarn:enriched[0]&&Math.abs(enriched[0].theta)>enriched[0].ltp*0.03},
+      stale});
+  }catch(e){res.json({error:e.message});}
+});
+// ================= END SIGNAL TERMINAL =================
